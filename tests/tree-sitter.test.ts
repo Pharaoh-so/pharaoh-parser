@@ -690,6 +690,8 @@ describe("functions nested in other functions", () => {
 					"  class Local { run() { const step = () => 0; return step(); } }",
 					"  return new Local();",
 					"}",
+					"export async function* pages() { function* page() {} yield* page(); }",
+					"const rows = function* () {};",
 				].join("\n"),
 			);
 			const parsed = parseFile(file, "server.ts");
@@ -714,10 +716,16 @@ describe("functions nested in other functions", () => {
 				{ fn: "local", owner: undefined, exported: false },
 				{ fn: "mapErrors", owner: "instrumentServer", exported: false },
 				{ fn: "outer", owner: undefined, exported: false },
+				{ fn: "page", owner: "pages", exported: false },
+				{ fn: "pages", owner: undefined, exported: true },
+				{ fn: "rows", owner: undefined, exported: false },
 				{ fn: "startServer", owner: undefined, exported: true },
 				{ fn: "step", owner: "outer.Local.run", exported: false },
 				{ fn: "wrapHandler", owner: "instrumentServer", exported: false },
 			]);
+			expect(parsed.functions.find((f) => f.name === "pages")?.signature).toBe(
+				"async function* pages()",
+			);
 			// Nested functions are neither exports nor duplicated classes.
 			const nested = new Set(shape.filter((s) => s.owner).map((s) => s.fn));
 			expect(parsed.exports.filter((e) => nested.has(e.name))).toEqual([]);

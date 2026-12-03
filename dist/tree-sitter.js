@@ -474,6 +474,7 @@ function extractNestedFunctions(node, source, functions, classes, exports) {
     for (const child of node.children) {
         switch (child.type) {
             case "function_declaration":
+            case "generator_function_declaration":
                 extractFunction(child, source, functions, exports);
                 break;
             case "lexical_declaration":
@@ -490,6 +491,7 @@ function extractNestedFunctions(node, source, functions, classes, exports) {
 function extractFromNode(node, source, functions, classes, imports, exports, currentClassName) {
     switch (node.type) {
         case "function_declaration":
+        case "generator_function_declaration":
             extractFunction(node, source, functions, exports, currentClassName);
             break;
         case "class_declaration":
@@ -765,6 +767,7 @@ const FUNCTION_VALUE_TYPES = new Set([
     "arrow_function",
     "function_expression",
     "function",
+    "generator_function",
 ]);
 /**
  * Extract a class field whose value is a function as a method of the class.
@@ -1226,6 +1229,7 @@ function exportDecorators(node) {
 function extractExportedDeclaration(child, source, functions, classes, exports, isDefault, decorators) {
     switch (child.type) {
         case "function_declaration":
+        case "generator_function_declaration":
             extractFunction(child, source, functions, exports);
             break;
         case "class_declaration":
@@ -1251,6 +1255,7 @@ function extractExportedDeclaration(child, source, functions, classes, exports, 
 /** `export default app`: a default export of an expression, named by its text. */
 function extractDefaultExpression(node, exports) {
     const hasDecl = node.children.some((c) => c.type === "function_declaration" ||
+        c.type === "generator_function_declaration" ||
         c.type === "class_declaration" ||
         c.type === "lexical_declaration");
     if (hasDecl)
@@ -1394,7 +1399,7 @@ function dynamicImportBindings(nameNode) {
  * @param name - Overrides the node's own name (for a function held by an object key)
  * @param keyword - What precedes the name: "function ", or "" when the name carries its role (`get total`)
  */
-function buildSignature(node, source, name = node.childForFieldName("name")?.text ?? "anonymous", keyword = "function ") {
+function buildSignature(node, source, name = node.childForFieldName("name")?.text ?? "anonymous", keyword = node.type.startsWith("generator_") ? "function* " : "function ") {
     const paramsNode = node.childForFieldName("parameters");
     const returnTypeNode = node.childForFieldName("return_type");
     const isAsync = source

@@ -664,6 +664,7 @@ function extractNestedFunctions(
 	for (const child of node.children) {
 		switch (child.type) {
 			case "function_declaration":
+			case "generator_function_declaration":
 				extractFunction(child, source, functions, exports);
 				break;
 			case "lexical_declaration":
@@ -689,6 +690,7 @@ function extractFromNode(
 ): void {
 	switch (node.type) {
 		case "function_declaration":
+		case "generator_function_declaration":
 			extractFunction(node, source, functions, exports, currentClassName);
 			break;
 
@@ -1034,6 +1036,7 @@ const FUNCTION_VALUE_TYPES = new Set([
 	"arrow_function",
 	"function_expression",
 	"function",
+	"generator_function",
 ]);
 
 /**
@@ -1629,6 +1632,7 @@ function extractExportedDeclaration(
 ): void {
 	switch (child.type) {
 		case "function_declaration":
+		case "generator_function_declaration":
 			extractFunction(child, source, functions, exports);
 			break;
 		case "class_declaration":
@@ -1660,6 +1664,7 @@ function extractDefaultExpression(
 	const hasDecl = node.children.some(
 		(c) =>
 			c.type === "function_declaration" ||
+			c.type === "generator_function_declaration" ||
 			c.type === "class_declaration" ||
 			c.type === "lexical_declaration",
 	);
@@ -1824,7 +1829,7 @@ function buildSignature(
 	node: SyntaxNode,
 	source: string,
 	name = node.childForFieldName("name")?.text ?? "anonymous",
-	keyword = "function ",
+	keyword = node.type.startsWith("generator_") ? "function* " : "function ",
 ): string {
 	const paramsNode = node.childForFieldName("parameters");
 	const returnTypeNode = node.childForFieldName("return_type");
