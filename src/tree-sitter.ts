@@ -108,6 +108,13 @@ const TS_COMPLEXITY: ComplexityRules = {
  */
 let fileCc: FileComplexity | null = null;
 
+/**
+ * The file being parsed: function expressions bound below module scope, kept
+ * only if a listed function holds them (assignOwners). Nothing else tells two
+ * bindings of one name apart, as in an IIFE or a block at module scope.
+ */
+let ownedOnly: Set<ParsedFunction> | null = null;
+
 /** A function's own complexity: from the file's walk, or its own walk outside one. */
 function ccOf(node: SyntaxNode): number {
 	return (
@@ -317,7 +324,9 @@ function parseScript(
 		const exports: ParsedExport[] = [];
 
 		const complexity = fileComplexity(tree.rootNode, TS_COMPLEXITY);
+		const ownerNeeded = new Set<ParsedFunction>();
 		fileCc = complexity;
+		ownedOnly = ownerNeeded;
 		try {
 			extractFromNode(
 				tree.rootNode,
@@ -329,8 +338,8 @@ function parseScript(
 			);
 		} finally {
 			fileCc = null;
+			ownedOnly = null;
 		}
-		assignOwners(functions);
 
 		// Extract top-level constants (separate pass — only program scope)
 		const constants = extractConstants(tree.rootNode);
@@ -355,6 +364,8 @@ function parseScript(
 			...(constants.length > 0 ? { constants } : {}),
 		};
 		extend?.(tree.rootNode, parsed);
+		// After the Vue step, whose Options members hold functions too.
+		parsed.functions = assignOwners(parsed.functions, ownerNeeded);
 		onTree?.(tree.rootNode, parsed);
 		return parsed;
 	} finally {
@@ -538,7 +549,8 @@ function addClassComponentMembers(
 	runtimeRefs: ParsedTemplateRef[],
 ): void {
 	for (const fn of functions) {
-		if (fn.className !== classComponent) continue;
+		// A class of the same name declared inside a function is another class
+		if (fn.className !== classComponent || fn.owner) continue;
 		members.set(fn.name, { read: fn.name });
 		if (isClassComponentHook(fn.name, fn.decorators)) {
 			runtimeRefs.push({
@@ -661,6 +673,8 @@ function extractNestedFunctions(
 	classes: ParsedClass[],
 	exports: ParsedExport[],
 ): void {
+	// A namespace's members are its own exports, never the file's: not listed here
+	if (node.type === "internal_module" || node.type === "module") return;
 	for (const child of node.children) {
 		switch (child.type) {
 			case "function_declaration":
@@ -1286,43 +1300,20 @@ function extractEnum(node: SyntaxNode, exports: ParsedExport[]): void {
 }
 
 /**
- * Whether `node` sits in the body of a function the parser names: a function
- * declaration, a class method, or a function bound to a variable or class field.
- */
-function insideNamedFunction(node: SyntaxNode): boolean {
-	for (let p = node.parent; p && p.type !== "program"; p = p.parent) {
-		switch (p.type) {
-			case "function_declaration":
-			case "generator_function_declaration":
-				return true;
-			case "method_definition":
-				if (p.parent?.type === "class_body") return true;
-				break;
-			case "arrow_function":
-			case "function_expression":
-			case "function": {
-				const holder = p.parent;
-				if (
-					(holder?.type === "variable_declarator" &&
-						holder.childForFieldName("name")?.type === "identifier") ||
-					holder?.type === "public_field_definition" ||
-					holder?.type === "field_definition"
-				)
-					return true;
-				break;
-			}
-		}
-	}
-	return false;
-}
-
-/**
  * Name, for each function nested in another listed function, the function it
  * is declared in, qualified the way its own name will be: `instrumentServer`,
  * `Class.method`, `outer.inner`. Found by source range, so it holds however the
  * function was extracted. Module-level functions and methods get none.
+ *
+ * A function in `ownerNeeded` that no listed function holds is dropped, and the
+ * functions inside it take the next listed function out as their owner.
+ *
+ * @returns The functions in their order, without the dropped ones
  */
-export function assignOwners(functions: ParsedFunction[]): void {
+export function assignOwners(
+	functions: ParsedFunction[],
+	ownerNeeded?: ReadonlySet<ParsedFunction>,
+): ParsedFunction[] {
 	const ranged = functions
 		.filter((fn) => fn.sourceStart !== undefined && fn.sourceEnd !== undefined)
 		.sort(
@@ -1330,6 +1321,7 @@ export function assignOwners(functions: ParsedFunction[]): void {
 				(a.sourceStart as number) - (b.sourceStart as number) ||
 				(b.sourceEnd as number) - (a.sourceEnd as number),
 		);
+	const dropped = new Set<ParsedFunction>();
 	const open: { end: number; qualified: string }[] = [];
 	for (const fn of ranged) {
 		const end = fn.sourceEnd as number;
@@ -1337,10 +1329,17 @@ export function assignOwners(functions: ParsedFunction[]): void {
 		while (open.length > 0 && (open.at(-1) as { end: number }).end < end)
 			open.pop();
 		const owner = open.at(-1)?.qualified;
+		if (!owner && ownerNeeded?.has(fn)) {
+			dropped.add(fn);
+			continue;
+		}
 		if (owner) fn.owner = owner;
 		const own = fn.className ? `${fn.className}.${fn.name}` : fn.name;
 		open.push({ end, qualified: owner ? `${owner}.${own}` : own });
 	}
+	return dropped.size > 0
+		? functions.filter((fn) => !dropped.has(fn))
+		: functions;
 }
 
 function extractVariableDeclaration(
@@ -1363,24 +1362,21 @@ function extractVariableDeclaration(
 			nameNode.type === "identifier" &&
 			FUNCTION_VALUE_TYPES.has(valueNode.type)
 		) {
-			// A function expression is kept at module scope and inside a named
-			// function, whose name qualifies it (owner); elsewhere (an IIFE, a block
-			// at module scope) nothing tells two bindings of one name apart. Arrows
-			// are kept everywhere, as before.
+			// A function expression below module scope is kept only inside a listed
+			// function, whose name qualifies it (owner, see ownedOnly); in an IIFE or
+			// a block at module scope nothing tells two bindings of one name apart.
+			// Arrows are kept everywhere, as before.
 			const scope = isExported ? node.parent?.parent : node.parent;
-			if (
-				valueNode.type !== "arrow_function" &&
-				scope?.type !== "program" &&
-				!insideNamedFunction(node)
-			)
-				continue;
+			const needsOwner =
+				valueNode.type !== "arrow_function" && scope?.type !== "program";
+			if (needsOwner && !ownedOnly) continue;
 			const name = nameNode.text;
 			const isAsync = source
 				.slice(valueNode.startIndex, valueNode.endIndex)
 				.startsWith("async");
 			const jsdoc = extractJSDoc(node);
 
-			functions.push({
+			const fn: ParsedFunction = {
 				name,
 				signature: buildArrowSignature(nameNode, valueNode, source),
 				sourceStart: declarator.startIndex,
@@ -1397,7 +1393,9 @@ function extractVariableDeclaration(
 				paramCount: countParams(valueNode),
 				cc: ccOf(valueNode),
 				...buildPropsMetadata(valueNode),
-			});
+			};
+			functions.push(fn);
+			if (needsOwner) ownedOnly?.add(fn);
 
 			if (isExported) {
 				exports.push({ name, kind: "function", isDefault: false });
@@ -1861,7 +1859,9 @@ function buildArrowSignature(
 	const arrow = arrowNode.type === "arrow_function";
 	let sig = "";
 	if (isAsync) sig += "async ";
-	sig += `const ${nameNode.text} = ${arrow ? "" : "function "}`;
+	const keyword =
+		arrowNode.type === "generator_function" ? "function* " : "function ";
+	sig += `const ${nameNode.text} = ${arrow ? "" : keyword}`;
 	sig += paramsNode?.text ?? "()";
 	if (returnTypeNode) sig += `: ${returnTypeNode.text.replace(/^:\s*/, "")}`;
 	if (arrow) sig += " => ...";

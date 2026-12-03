@@ -29,6 +29,11 @@ export declare function countParams(node: SyntaxNode): number;
  * is declared in, qualified the way its own name will be: `instrumentServer`,
  * `Class.method`, `outer.inner`. Found by source range, so it holds however the
  * function was extracted. Module-level functions and methods get none.
+ *
+ * A function in `ownerNeeded` that no listed function holds is dropped, and the
+ * functions inside it take the next listed function out as their owner.
+ *
+ * @returns The functions in their order, without the dropped ones
  */
-export declare function assignOwners(functions: ParsedFunction[]): void;
+export declare function assignOwners(functions: ParsedFunction[], ownerNeeded?: ReadonlySet<ParsedFunction>): ParsedFunction[];
 //# sourceMappingURL=tree-sitter.d.ts.map
