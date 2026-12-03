@@ -606,6 +606,7 @@ describe("function expressions held by variables", () => {
 					"};",
 					"(function ($) {",
 					"  var formatName = function (name) { return name; };",
+					"  var wrap = function () { var inner = function () {}; return inner; };",
 					"})(jQuery);",
 					"const handlers = register(function () {});",
 					"const { tag = 'fallback' } = function () {};",
@@ -635,9 +636,10 @@ describe("function expressions held by variables", () => {
 					async: true,
 					params: 1,
 				},
-				// formatName, a function expression inside the IIFE, isn't listed: a
-				// function is identified by file and name, which can't tell nested
-				// bindings of one name apart, so function expressions stay at module scope.
+				// formatName, wrap and inner, function expressions inside the IIFE, aren't
+				// listed: no listed function holds them to tell them apart from another
+				// binding of their name, so outside one function expressions stay at
+				// module scope (however deep they sit).
 			]);
 			expect(parsed.functions[1].signature).toBe(
 				"async const loader = function (importer)",
@@ -650,6 +652,136 @@ describe("function expressions held by variables", () => {
 			expect(parsed.constants.map((constant) => constant.name)).toEqual([
 				"handlers",
 				"limit",
+			]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("functions nested in other functions", () => {
+	it("names a Vue Options member as the owner of the functions it declares", () => {
+		// Breaks if owners are named before the Vue step adds Options members:
+		// each method's `helper` would then be one unqualified function.
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nested-vue-"));
+		try {
+			const file = path.join(dir, "Widget.vue");
+			fs.writeFileSync(
+				file,
+				[
+					"<template><div /></template>",
+					"<script>",
+					"export default {",
+					"  methods: {",
+					"    one() { const helper = () => 1; return helper(); },",
+					"    two() { const helper = () => 2; return helper(); },",
+					"  },",
+					"};",
+					"</script>",
+				].join("\n"),
+			);
+			const parsed = parseFile(file, "Widget.vue");
+			const owners = parsed.functions
+				.filter((f) => f.name === "helper")
+				.map((f) => f.owner)
+				.sort();
+			expect(owners).toEqual(["Widget.one", "Widget.two"]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("extracts them wherever they're declared and names the function each sits in", () => {
+		// Breaks if a named function inside an exported function or a method is
+		// missed (its calls then land on its owner, a hop too close) or if a
+		// nested function loses its owner (two of one name become one function).
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nested-functions-"));
+		try {
+			const file = path.join(dir, "server.ts");
+			fs.writeFileSync(
+				file,
+				[
+					"export function instrumentServer() {",
+					"  function wrapHandler() { return mapErrors(); }",
+					"  const mapErrors = () => 1;",
+					"  return wrapHandler;",
+					"}",
+					"export const startServer = async () => {",
+					"  const createServer = function () {",
+					"    function inner() {}",
+					"    return inner;",
+					"  };",
+					"  return createServer();",
+					"};",
+					"function local() { const helper = function () {}; return helper; }",
+					"export class Api {",
+					"  handle() { const check = () => true; return check(); }",
+					"  field = () => { function deep() {} return deep; };",
+					"}",
+					"export default function () { function fromDefault() {} return fromDefault; }",
+					"function outer() {",
+					"  class Local { run() { const step = () => 0; return step(); } }",
+					"  return new Local();",
+					"}",
+					"export async function* pages() { function* page() {} yield* page(); }",
+					"export namespace Ns { export function member() {} }",
+					"function one() { function helper() {} return helper; }",
+					"function two() { function helper() {} return helper; }",
+					"const rows = function* () {};",
+				].join("\n"),
+			);
+			const parsed = parseFile(file, "server.ts");
+			const shape = parsed.functions
+				.map((f) => ({
+					fn: f.className ? `${f.className}.${f.name}` : f.name,
+					owner: f.owner,
+					exported: f.isExported,
+				}))
+				.sort((a, b) => {
+					const x = `${a.fn} ${a.owner}`;
+					const y = `${b.fn} ${b.owner}`;
+					return x < y ? -1 : x > y ? 1 : 0;
+				});
+			expect(shape).toEqual([
+				{ fn: "Api.field", owner: undefined, exported: false },
+				{ fn: "Api.handle", owner: undefined, exported: false },
+				{ fn: "Local.run", owner: "outer", exported: false },
+				{ fn: "check", owner: "Api.handle", exported: false },
+				{ fn: "createServer", owner: "startServer", exported: false },
+				{ fn: "deep", owner: "Api.field", exported: false },
+				{ fn: "fromDefault", owner: undefined, exported: false },
+				{ fn: "helper", owner: "local", exported: false },
+				// One name in two functions: two functions, told apart by their owner
+				{ fn: "helper", owner: "one", exported: false },
+				{ fn: "helper", owner: "two", exported: false },
+				{ fn: "inner", owner: "startServer.createServer", exported: false },
+				{ fn: "instrumentServer", owner: undefined, exported: true },
+				{ fn: "local", owner: undefined, exported: false },
+				{ fn: "mapErrors", owner: "instrumentServer", exported: false },
+				{ fn: "one", owner: undefined, exported: false },
+				{ fn: "outer", owner: undefined, exported: false },
+				{ fn: "page", owner: "pages", exported: false },
+				{ fn: "pages", owner: undefined, exported: true },
+				{ fn: "rows", owner: undefined, exported: false },
+				{ fn: "startServer", owner: undefined, exported: true },
+				{ fn: "step", owner: "outer.Local.run", exported: false },
+				{ fn: "two", owner: undefined, exported: false },
+				{ fn: "wrapHandler", owner: "instrumentServer", exported: false },
+			]);
+			expect(parsed.functions.find((f) => f.name === "pages")?.signature).toBe(
+				"async function* pages()",
+			);
+			expect(parsed.functions.find((f) => f.name === "rows")?.signature).toBe(
+				"const rows = function* ()",
+			);
+			// A namespace's members are its own, never the file's exports
+			expect(parsed.exports.map((e) => e.name)).not.toContain("member");
+			// Nested functions are neither exports nor duplicated classes.
+			const nested = new Set(shape.filter((s) => s.owner).map((s) => s.fn));
+			expect(parsed.exports.filter((e) => nested.has(e.name))).toEqual([]);
+			expect(parsed.classes.map((c) => c.name).sort()).toEqual([
+				"Api",
+				"Local",
 			]);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });

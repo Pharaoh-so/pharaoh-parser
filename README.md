@@ -9,6 +9,7 @@ Open-source AST parser used by [Pharaoh](https://pharaoh.so) to extract structur
 | Extracted | Example |
 |-----------|---------|
 | Function names | `authenticateUser` |
+| Nested functions' owners | `owner: "createServer"` for a named function declared inside `createServer` (TypeScript, JavaScript, Vue) |
 | Function signatures | `async function authenticateUser(email: string, password: string): Promise<User>` |
 | Line numbers | `lineStart: 15, lineEnd: 48` |
 | Complexity scores | `cc: 7`, each function's own cyclomatic complexity under one rule for every language, and a file's `excess` over 10 ([how they're counted](docs/complexity.md)) |

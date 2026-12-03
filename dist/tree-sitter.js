@@ -61,6 +61,12 @@ const TS_COMPLEXITY = {
  * without walking its body again.
  */
 let fileCc = null;
+/**
+ * The file being parsed: function expressions bound below module scope, kept
+ * only if a listed function holds them (assignOwners). Nothing else tells two
+ * bindings of one name apart, as in an IIFE or a block at module scope.
+ */
+let ownedOnly = null;
 /** A function's own complexity: from the file's walk, or its own walk outside one. */
 function ccOf(node) {
     return (fileCc?.ccAt.get(node.startIndex) ?? ownComplexity(node, TS_COMPLEXITY));
@@ -229,12 +235,15 @@ function parseScript(source, relativePath, ext, onTree, extend) {
         const imports = [];
         const exports = [];
         const complexity = fileComplexity(tree.rootNode, TS_COMPLEXITY);
+        const ownerNeeded = new Set();
         fileCc = complexity;
+        ownedOnly = ownerNeeded;
         try {
             extractFromNode(tree.rootNode, source, functions, classes, imports, exports);
         }
         finally {
             fileCc = null;
+            ownedOnly = null;
         }
         // Extract top-level constants (separate pass — only program scope)
         const constants = extractConstants(tree.rootNode);
@@ -258,6 +267,8 @@ function parseScript(source, relativePath, ext, onTree, extend) {
             ...(constants.length > 0 ? { constants } : {}),
         };
         extend?.(tree.rootNode, parsed);
+        // After the Vue step, whose Options members hold functions too.
+        parsed.functions = assignOwners(parsed.functions, ownerNeeded);
         onTree?.(tree.rootNode, parsed);
         return parsed;
     }
@@ -378,7 +389,8 @@ function recordMember(targets, member, fn, componentName) {
 /** A class component's methods as what template names reach, and its lifecycle hooks as runtime calls. */
 function addClassComponentMembers(functions, classComponent, members, runtimeRefs) {
     for (const fn of functions) {
-        if (fn.className !== classComponent)
+        // A class of the same name declared inside a function is another class
+        if (fn.className !== classComponent || fn.owner)
             continue;
         members.set(fn.name, { read: fn.name });
         if (isClassComponentHook(fn.name, fn.decorators)) {
@@ -461,14 +473,46 @@ function extractOptionsMember(member, name, source, functions, className) {
         decorators: [],
     });
 }
+/**
+ * Extract the named functions declared below `node`'s own declaration: function
+ * declarations, function-valued bindings and classes, at any depth. The export
+ * and class paths extract a declaration without walking into its body, so this
+ * gives the functions nested in exported functions and in methods the same
+ * treatment as those nested in other functions. Imports stay with
+ * extractFromNode, as before.
+ */
+function extractNestedFunctions(node, source, functions, classes, exports) {
+    // A namespace's members are its own exports, never the file's: not listed here
+    if (node.type === "internal_module" || node.type === "module")
+        return;
+    for (const child of node.children) {
+        switch (child.type) {
+            case "function_declaration":
+            case "generator_function_declaration":
+                extractFunction(child, source, functions, exports);
+                break;
+            case "lexical_declaration":
+            case "variable_declaration":
+                extractVariableDeclaration(child, source, functions, exports);
+                break;
+            case "class_declaration":
+                extractClass(child, source, classes, functions, exports);
+                break;
+        }
+        extractNestedFunctions(child, source, functions, classes, exports);
+    }
+}
 function extractFromNode(node, source, functions, classes, imports, exports, currentClassName) {
     switch (node.type) {
         case "function_declaration":
+        case "generator_function_declaration":
             extractFunction(node, source, functions, exports, currentClassName);
             break;
         case "class_declaration":
             extractClass(node, source, classes, functions, exports);
-            return; // Don't recurse — extractClass handles children
+            // extractClass reads the members; the functions their bodies declare are found here
+            extractNestedFunctions(node, source, functions, classes, exports);
+            return;
         case "lexical_declaration":
         case "variable_declaration":
             extractVariableDeclaration(node, source, functions, exports);
@@ -477,7 +521,10 @@ function extractFromNode(node, source, functions, classes, imports, exports, cur
             break;
         case "export_statement":
             extractExportStatement(node, source, functions, classes, imports, exports);
-            return; // Don't recurse — handled inside
+            // The declaration itself is handled inside; the functions its body declares are found here
+            for (const declaration of node.children)
+                extractNestedFunctions(declaration, source, functions, classes, exports);
+            return;
         case "import_statement":
             extractImport(node, imports);
             break;
@@ -734,6 +781,7 @@ const FUNCTION_VALUE_TYPES = new Set([
     "arrow_function",
     "function_expression",
     "function",
+    "generator_function",
 ]);
 /**
  * Extract a class field whose value is a function as a method of the class.
@@ -911,6 +959,43 @@ function extractEnum(node, exports) {
         exports.push({ name: nameNode.text, kind: "type", isDefault: false });
     }
 }
+/**
+ * Name, for each function nested in another listed function, the function it
+ * is declared in, qualified the way its own name will be: `instrumentServer`,
+ * `Class.method`, `outer.inner`. Found by source range, so it holds however the
+ * function was extracted. Module-level functions and methods get none.
+ *
+ * A function in `ownerNeeded` that no listed function holds is dropped, and the
+ * functions inside it take the next listed function out as their owner.
+ *
+ * @returns The functions in their order, without the dropped ones
+ */
+export function assignOwners(functions, ownerNeeded) {
+    const ranged = functions
+        .filter((fn) => fn.sourceStart !== undefined && fn.sourceEnd !== undefined)
+        .sort((a, b) => a.sourceStart - b.sourceStart ||
+        b.sourceEnd - a.sourceEnd);
+    const dropped = new Set();
+    const open = [];
+    for (const fn of ranged) {
+        const end = fn.sourceEnd;
+        // Sorted by start, so the innermost open range that ends at or after this one contains it
+        while (open.length > 0 && open.at(-1).end < end)
+            open.pop();
+        const owner = open.at(-1)?.qualified;
+        if (!owner && ownerNeeded?.has(fn)) {
+            dropped.add(fn);
+            continue;
+        }
+        if (owner)
+            fn.owner = owner;
+        const own = fn.className ? `${fn.className}.${fn.name}` : fn.name;
+        open.push({ end, qualified: owner ? `${owner}.${own}` : own });
+    }
+    return dropped.size > 0
+        ? functions.filter((fn) => !dropped.has(fn))
+        : functions;
+}
 function extractVariableDeclaration(node, source, functions, exports) {
     for (const declarator of node.children) {
         if (declarator.type !== "variable_declarator")
@@ -922,18 +1007,20 @@ function extractVariableDeclaration(node, source, functions, exports) {
         const isExported = node.parent?.type === "export_statement";
         if (nameNode.type === "identifier" &&
             FUNCTION_VALUE_TYPES.has(valueNode.type)) {
-            // A function is identified by its file and name, which can't tell two
-            // nested bindings of one name apart: a function expression is kept at
-            // module scope only (arrows everywhere, as before).
+            // A function expression below module scope is kept only inside a listed
+            // function, whose name qualifies it (owner, see ownedOnly); in an IIFE or
+            // a block at module scope nothing tells two bindings of one name apart.
+            // Arrows are kept everywhere, as before.
             const scope = isExported ? node.parent?.parent : node.parent;
-            if (valueNode.type !== "arrow_function" && scope?.type !== "program")
+            const needsOwner = valueNode.type !== "arrow_function" && scope?.type !== "program";
+            if (needsOwner && !ownedOnly)
                 continue;
             const name = nameNode.text;
             const isAsync = source
                 .slice(valueNode.startIndex, valueNode.endIndex)
                 .startsWith("async");
             const jsdoc = extractJSDoc(node);
-            functions.push({
+            const fn = {
                 name,
                 signature: buildArrowSignature(nameNode, valueNode, source),
                 sourceStart: declarator.startIndex,
@@ -950,7 +1037,10 @@ function extractVariableDeclaration(node, source, functions, exports) {
                 paramCount: countParams(valueNode),
                 cc: ccOf(valueNode),
                 ...buildPropsMetadata(valueNode),
-            });
+            };
+            functions.push(fn);
+            if (needsOwner)
+                ownedOnly?.add(fn);
             if (isExported) {
                 exports.push({ name, kind: "function", isDefault: false });
             }
@@ -1139,6 +1229,7 @@ function exportDecorators(node) {
 function extractExportedDeclaration(child, source, functions, classes, exports, isDefault, decorators) {
     switch (child.type) {
         case "function_declaration":
+        case "generator_function_declaration":
             extractFunction(child, source, functions, exports);
             break;
         case "class_declaration":
@@ -1164,6 +1255,7 @@ function extractExportedDeclaration(child, source, functions, classes, exports, 
 /** `export default app`: a default export of an expression, named by its text. */
 function extractDefaultExpression(node, exports) {
     const hasDecl = node.children.some((c) => c.type === "function_declaration" ||
+        c.type === "generator_function_declaration" ||
         c.type === "class_declaration" ||
         c.type === "lexical_declaration");
     if (hasDecl)
@@ -1307,7 +1399,7 @@ function dynamicImportBindings(nameNode) {
  * @param name - Overrides the node's own name (for a function held by an object key)
  * @param keyword - What precedes the name: "function ", or "" when the name carries its role (`get total`)
  */
-function buildSignature(node, source, name = node.childForFieldName("name")?.text ?? "anonymous", keyword = "function ") {
+function buildSignature(node, source, name = node.childForFieldName("name")?.text ?? "anonymous", keyword = node.type.startsWith("generator_") ? "function* " : "function ") {
     const paramsNode = node.childForFieldName("parameters");
     const returnTypeNode = node.childForFieldName("return_type");
     const isAsync = source
@@ -1333,7 +1425,8 @@ function buildArrowSignature(nameNode, arrowNode, source) {
     let sig = "";
     if (isAsync)
         sig += "async ";
-    sig += `const ${nameNode.text} = ${arrow ? "" : "function "}`;
+    const keyword = arrowNode.type === "generator_function" ? "function* " : "function ";
+    sig += `const ${nameNode.text} = ${arrow ? "" : keyword}`;
     sig += paramsNode?.text ?? "()";
     if (returnTypeNode)
         sig += `: ${returnTypeNode.text.replace(/^:\s*/, "")}`;
