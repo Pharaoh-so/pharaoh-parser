@@ -635,9 +635,9 @@ describe("function expressions held by variables", () => {
 					async: true,
 					params: 1,
 				},
-				// formatName, a function expression inside the IIFE, isn't listed: a
-				// function is identified by file and name, which can't tell nested
-				// bindings of one name apart, so function expressions stay at module scope.
+				// formatName, a function expression inside the IIFE, isn't listed: no
+				// named function encloses it to tell it apart from another binding of
+				// that name, so outside one function expressions stay at module scope.
 			]);
 			expect(parsed.functions[1].signature).toBe(
 				"async const loader = function (importer)",
@@ -650,6 +650,80 @@ describe("function expressions held by variables", () => {
 			expect(parsed.constants.map((constant) => constant.name)).toEqual([
 				"handlers",
 				"limit",
+			]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("functions nested in other functions", () => {
+	it("extracts them wherever they're declared and names the function each sits in", () => {
+		// Breaks if a named function inside an exported function or a method is
+		// missed (its calls then land on its owner, a hop too close) or if a
+		// nested function loses its owner (two of one name become one function).
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nested-functions-"));
+		try {
+			const file = path.join(dir, "server.ts");
+			fs.writeFileSync(
+				file,
+				[
+					"export function instrumentServer() {",
+					"  function wrapHandler() { return mapErrors(); }",
+					"  const mapErrors = () => 1;",
+					"  return wrapHandler;",
+					"}",
+					"export const startServer = async () => {",
+					"  const createServer = function () {",
+					"    function inner() {}",
+					"    return inner;",
+					"  };",
+					"  return createServer();",
+					"};",
+					"function local() { const helper = function () {}; return helper; }",
+					"export class Api {",
+					"  handle() { const check = () => true; return check(); }",
+					"  field = () => { function deep() {} return deep; };",
+					"}",
+					"export default function () { function fromDefault() {} return fromDefault; }",
+					"function outer() {",
+					"  class Local { run() { const step = () => 0; return step(); } }",
+					"  return new Local();",
+					"}",
+				].join("\n"),
+			);
+			const parsed = parseFile(file, "server.ts");
+			const shape = parsed.functions
+				.map((f) => ({
+					fn: f.className ? `${f.className}.${f.name}` : f.name,
+					owner: f.owner,
+					exported: f.isExported,
+				}))
+				.sort((a, b) => (a.fn < b.fn ? -1 : a.fn > b.fn ? 1 : 0));
+			expect(shape).toEqual([
+				{ fn: "Api.field", owner: undefined, exported: false },
+				{ fn: "Api.handle", owner: undefined, exported: false },
+				{ fn: "Local.run", owner: "outer", exported: false },
+				{ fn: "check", owner: "Api.handle", exported: false },
+				{ fn: "createServer", owner: "startServer", exported: false },
+				{ fn: "deep", owner: "Api.field", exported: false },
+				{ fn: "fromDefault", owner: undefined, exported: false },
+				{ fn: "helper", owner: "local", exported: false },
+				{ fn: "inner", owner: "startServer.createServer", exported: false },
+				{ fn: "instrumentServer", owner: undefined, exported: true },
+				{ fn: "local", owner: undefined, exported: false },
+				{ fn: "mapErrors", owner: "instrumentServer", exported: false },
+				{ fn: "outer", owner: undefined, exported: false },
+				{ fn: "startServer", owner: undefined, exported: true },
+				{ fn: "step", owner: "outer.Local.run", exported: false },
+				{ fn: "wrapHandler", owner: "instrumentServer", exported: false },
+			]);
+			// Nested functions are neither exports nor duplicated classes.
+			const nested = new Set(shape.filter((s) => s.owner).map((s) => s.fn));
+			expect(parsed.exports.filter((e) => nested.has(e.name))).toEqual([]);
+			expect(parsed.classes.map((c) => c.name).sort()).toEqual([
+				"Api",
+				"Local",
 			]);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });

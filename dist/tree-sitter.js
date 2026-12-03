@@ -236,6 +236,7 @@ function parseScript(source, relativePath, ext, onTree, extend) {
         finally {
             fileCc = null;
         }
+        assignOwners(functions);
         // Extract top-level constants (separate pass — only program scope)
         const constants = extractConstants(tree.rootNode);
         // Determine language from extension
@@ -461,6 +462,31 @@ function extractOptionsMember(member, name, source, functions, className) {
         decorators: [],
     });
 }
+/**
+ * Extract the named functions declared below `node`'s own declaration: function
+ * declarations, function-valued bindings and classes, at any depth. The export
+ * and class paths extract a declaration without walking into its body, so this
+ * gives the functions nested in exported functions and in methods the same
+ * treatment as those nested in other functions. Imports stay with
+ * extractFromNode, as before.
+ */
+function extractNestedFunctions(node, source, functions, classes, exports) {
+    for (const child of node.children) {
+        switch (child.type) {
+            case "function_declaration":
+                extractFunction(child, source, functions, exports);
+                break;
+            case "lexical_declaration":
+            case "variable_declaration":
+                extractVariableDeclaration(child, source, functions, exports);
+                break;
+            case "class_declaration":
+                extractClass(child, source, classes, functions, exports);
+                break;
+        }
+        extractNestedFunctions(child, source, functions, classes, exports);
+    }
+}
 function extractFromNode(node, source, functions, classes, imports, exports, currentClassName) {
     switch (node.type) {
         case "function_declaration":
@@ -468,7 +494,9 @@ function extractFromNode(node, source, functions, classes, imports, exports, cur
             break;
         case "class_declaration":
             extractClass(node, source, classes, functions, exports);
-            return; // Don't recurse — extractClass handles children
+            // extractClass reads the members; the functions their bodies declare are found here
+            extractNestedFunctions(node, source, functions, classes, exports);
+            return;
         case "lexical_declaration":
         case "variable_declaration":
             extractVariableDeclaration(node, source, functions, exports);
@@ -477,7 +505,10 @@ function extractFromNode(node, source, functions, classes, imports, exports, cur
             break;
         case "export_statement":
             extractExportStatement(node, source, functions, classes, imports, exports);
-            return; // Don't recurse — handled inside
+            // The declaration itself is handled inside; the functions its body declares are found here
+            for (const declaration of node.children)
+                extractNestedFunctions(declaration, source, functions, classes, exports);
+            return;
         case "import_statement":
             extractImport(node, imports);
             break;
@@ -911,6 +942,59 @@ function extractEnum(node, exports) {
         exports.push({ name: nameNode.text, kind: "type", isDefault: false });
     }
 }
+/**
+ * Whether `node` sits in the body of a function the parser names: a function
+ * declaration, a class method, or a function bound to a variable or class field.
+ */
+function insideNamedFunction(node) {
+    for (let p = node.parent; p && p.type !== "program"; p = p.parent) {
+        switch (p.type) {
+            case "function_declaration":
+            case "generator_function_declaration":
+                return true;
+            case "method_definition":
+                if (p.parent?.type === "class_body")
+                    return true;
+                break;
+            case "arrow_function":
+            case "function_expression":
+            case "function": {
+                const holder = p.parent;
+                if ((holder?.type === "variable_declarator" &&
+                    holder.childForFieldName("name")?.type === "identifier") ||
+                    holder?.type === "public_field_definition" ||
+                    holder?.type === "field_definition")
+                    return true;
+                break;
+            }
+        }
+    }
+    return false;
+}
+/**
+ * Name, for each function nested in another listed function, the function it
+ * is declared in, qualified the way its own name will be: `instrumentServer`,
+ * `Class.method`, `outer.inner`. Found by source range, so it holds however the
+ * function was extracted. Module-level functions and methods get none.
+ */
+export function assignOwners(functions) {
+    const ranged = functions
+        .filter((fn) => fn.sourceStart !== undefined && fn.sourceEnd !== undefined)
+        .sort((a, b) => a.sourceStart - b.sourceStart ||
+        b.sourceEnd - a.sourceEnd);
+    const open = [];
+    for (const fn of ranged) {
+        const end = fn.sourceEnd;
+        // Sorted by start, so the innermost open range that ends at or after this one contains it
+        while (open.length > 0 && open.at(-1).end < end)
+            open.pop();
+        const owner = open.at(-1)?.qualified;
+        if (owner)
+            fn.owner = owner;
+        const own = fn.className ? `${fn.className}.${fn.name}` : fn.name;
+        open.push({ end, qualified: owner ? `${owner}.${own}` : own });
+    }
+}
 function extractVariableDeclaration(node, source, functions, exports) {
     for (const declarator of node.children) {
         if (declarator.type !== "variable_declarator")
@@ -922,11 +1006,14 @@ function extractVariableDeclaration(node, source, functions, exports) {
         const isExported = node.parent?.type === "export_statement";
         if (nameNode.type === "identifier" &&
             FUNCTION_VALUE_TYPES.has(valueNode.type)) {
-            // A function is identified by its file and name, which can't tell two
-            // nested bindings of one name apart: a function expression is kept at
-            // module scope only (arrows everywhere, as before).
+            // A function expression is kept at module scope and inside a named
+            // function, whose name qualifies it (owner); elsewhere (an IIFE, a block
+            // at module scope) nothing tells two bindings of one name apart. Arrows
+            // are kept everywhere, as before.
             const scope = isExported ? node.parent?.parent : node.parent;
-            if (valueNode.type !== "arrow_function" && scope?.type !== "program")
+            if (valueNode.type !== "arrow_function" &&
+                scope?.type !== "program" &&
+                !insideNamedFunction(node))
                 continue;
             const name = nameNode.text;
             const isAsync = source

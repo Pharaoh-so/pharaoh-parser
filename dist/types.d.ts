@@ -11,6 +11,13 @@ export interface ParsedFunction {
     isExported: boolean;
     isAsync: boolean;
     className?: string;
+    /**
+     * For a function declared inside another listed function, that function's
+     * qualified name (`instrumentServer`, `Class.method`, `outer.inner`); absent
+     * at module level and on methods of module-level classes. TypeScript,
+     * JavaScript and Vue only.
+     */
+    owner?: string;
     jsdoc?: string;
     bodyHash: string;
     paramCount: number;
